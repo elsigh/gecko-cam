@@ -5,6 +5,18 @@ GLOBAL_MOTION_TRIGGER = "global_motion"
 BOWL_ACTIVITY_TRIGGER = "bowl_activity"
 
 
+def foreground_percent(foreground_pixels: float, frame_pixels: float) -> float:
+    """Percent of the analyzed frame flagged as foreground.
+
+    ``frame_pixels`` is the cropped lores frame. The coverage-stall log used
+    to divide by a name that was never defined, which killed the process on
+    the first stalled frame after the evening warmup.
+    """
+    if frame_pixels <= 0:
+        return 0.0
+    return 100.0 * foreground_pixels / frame_pixels
+
+
 def choose_trigger_reason(
     *,
     global_motion_frames: int,

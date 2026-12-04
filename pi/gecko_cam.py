@@ -50,6 +50,7 @@ from motion_trigger import (
     BOWL_ACTIVITY_TRIGGER,
     GLOBAL_MOTION_TRIGGER,
     choose_trigger_reason,
+    foreground_percent,
 )
 from upload_event import upload_event
 
@@ -357,10 +358,12 @@ def run() -> None:
     capture_motion_score = 0.0
     capture_peak_motion_score = 0.0
     capture_trace_points: list[MotionTracePoint] = []
+    capture_bowl_samples: list[tuple[float, float, float]] = []
     capture_trigger_reason = GLOBAL_MOTION_TRIGGER
     capture_trigger_bowl_motion_pixels = 0
     capture_triggered_at_ms = 0
     recent_trace_points: deque[MotionTracePoint] = deque()
+    recent_bowl_samples: deque[tuple[float, float, float]] = deque()
     capture_started_in_feeding_window = False
     warmup_remaining = WARMUP_FRAMES
     consecutive_high_motion = 0
@@ -417,6 +420,11 @@ def run() -> None:
         while recent_trace_points and recent_trace_points[0].timestamp < cutoff:
             recent_trace_points.popleft()
 
+    def trim_recent_bowl_samples(now: float) -> None:
+        cutoff = now - TRACE_HISTORY_SECONDS
+        while recent_bowl_samples and recent_bowl_samples[0][0] < cutoff:
+            recent_bowl_samples.popleft()
+
     def build_trace_point(
         contours: list[np.ndarray],
         motion_score: float,
@@ -424,6 +432,7 @@ def run() -> None:
         timestamp: float,
         frame_width: int,
         frame_height: int,
+        bowl_motion_pixels: float,
     ) -> MotionTracePoint | None:
         if motion_score <= 0:
             return None
@@ -451,6 +460,7 @@ def run() -> None:
             motion_score=float(motion_score),
             coverage_fraction=float(coverage_fraction),
             zone=zone_for_point(float(normalized_x), float(normalized_y)),
+            bowl_motion_pixels=float(bowl_motion_pixels),
         )
 
     def handle_signal(signum, frame):
@@ -523,6 +533,7 @@ def run() -> None:
                         capture_trace_points,
                         feeding_window_active=capture_started_in_feeding_window,
                         peak_motion_score=capture_peak_motion_score,
+                        bowl_samples=capture_bowl_samples,
                     )
                     log.info(
                         "Clip saved (%.0fs total, %.0fs idle, %s): %s",
@@ -561,6 +572,7 @@ def run() -> None:
                     clip_upload_path = None
                     capture_peak_motion_score = 0.0
                     capture_trace_points = []
+                    capture_bowl_samples = []
                     motion_cooldown = COOLDOWN_SECONDS
 
             if not motion_analysis_enabled and not capturing:
@@ -691,7 +703,7 @@ def run() -> None:
                         "Coverage filter blocking for %.0fs (%.1f%% fg) — "
                         "resetting background model.",
                         stall_seconds,
-                        100.0 * total_fg_pixels / FRAME_PIXELS,
+                        foreground_percent(total_fg_pixels, motion_frame_pixels),
                     )
                     bg_sub = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=50)
                     last_frame_passed_filters = now
@@ -740,6 +752,10 @@ def run() -> None:
                 int(bowl_left * motion_frame_width):int(bowl_right * motion_frame_width),
             ]
             bowl_motion_pixels = cv2.countNonZero(bowl_mask)
+            recent_bowl_samples.append((now, float(bowl_motion_pixels), float(coverage_fraction)))
+            trim_recent_bowl_samples(now)
+            if capturing:
+                capture_bowl_samples.append((now, float(bowl_motion_pixels), float(coverage_fraction)))
             motion_summary["maxMotionScore"] = max(
                 float(motion_summary["maxMotionScore"]),
                 motion_score,
@@ -756,6 +772,7 @@ def run() -> None:
                 now,
                 motion_frame_width,
                 motion_frame_height,
+                bowl_motion_pixels,
             )
             if trace_point is not None:
                 recent_trace_points.append(trace_point)
@@ -1013,6 +1030,11 @@ def run() -> None:
                     point
                     for point in recent_trace_points
                     if point.timestamp >= now - RING_BUFFER_SECONDS
+                ]
+                capture_bowl_samples = [
+                    sample
+                    for sample in recent_bowl_samples
+                    if sample[0] >= now - RING_BUFFER_SECONDS
                 ]
                 capturing = True
                 motion_summary["capturesStarted"] += 1
