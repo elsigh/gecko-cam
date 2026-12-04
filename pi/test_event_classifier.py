@@ -6,9 +6,11 @@ from event_classifier import (
     DEFAULT_KEEP_SCORE,
     DISCARD,
     KEEP_VIDEO,
+    SUBSTANTIAL_BOWL_PIXELS,
     SUMMARY_ONLY,
     MotionTracePoint,
     classify_event,
+    score_logged_capture,
     trace_from_gray_frames,
     zone_for_point,
 )
@@ -22,6 +24,7 @@ def point(
     motion_score: float = 1800,
     coverage_fraction: float = 0.02,
     zone: str = "open",
+    bowl_motion_pixels: float = 0,
 ) -> MotionTracePoint:
     return MotionTracePoint(
         timestamp=timestamp,
@@ -30,6 +33,7 @@ def point(
         motion_score=motion_score,
         coverage_fraction=coverage_fraction,
         zone=zone,
+        bowl_motion_pixels=bowl_motion_pixels,
     )
 
 
@@ -344,6 +348,155 @@ class EventClassifierTests(unittest.TestCase):
             peak_motion_score=flash_peak,
         )
         self.assertEqual(lighting.retention_category, DISCARD)
+
+    def test_hide_mouth_burst_without_a_later_bowl_centroid_is_kept(self) -> None:
+        # Live MOG2 often emits only the body burst. The head is in the bowl
+        # on those same frames, but the centroid stays at the hide and the
+        # small follow-up frame never becomes a point.
+        bare = [
+            point(0.00, 144, 139, motion_score=1408, zone="rock_hide"),
+            point(0.10, 142, 143, motion_score=912, zone="rock_hide"),
+            point(0.20, 145, 140, motion_score=832, zone="rock_hide"),
+        ]
+        before = classify_event(bare, feeding_window_active=True, peak_motion_score=1408)
+        self.assertLess(before.interest_score, DEFAULT_KEEP_SCORE)
+        self.assertEqual(before.summary, "Small twitch")
+
+        caught = [
+            point(item.timestamp, item.x, item.y, motion_score=item.motion_score, zone=item.zone, bowl_motion_pixels=600)
+            for item in bare
+        ]
+        after = classify_event(caught, feeding_window_active=True, peak_motion_score=1408)
+        self.assertEqual(after.summary, "Quick strike at the bowl")
+        self.assertGreaterEqual(after.interest_score, DEFAULT_KEEP_SCORE)
+        self.assertEqual(after.retention_category, KEEP_VIDEO)
+
+    def test_two_centroid_hits_are_still_not_a_catch(self) -> None:
+        points = [
+            point(0, 120, 190, zone="bowl", bowl_motion_pixels=0),
+            point(0.2, 124, 194, zone="bowl", bowl_motion_pixels=0),
+        ]
+        classification = classify_event(points, feeding_window_active=True, peak_motion_score=2200)
+        self.assertNotEqual(classification.summary, "Quick strike at the bowl")
+        self.assertLess(classification.interest_score, DEFAULT_KEEP_SCORE)
+
+    def test_two_gecko_sized_bowl_frames_are_a_catch(self) -> None:
+        # Feeding-window global motion arms on two frames. A stationary
+        # blob this size used to be "Small twitch" at 0.12.
+        points = [
+            point(0.0, 130, 190, motion_score=2228, zone="bowl", bowl_motion_pixels=1785),
+            point(0.1, 132, 191, motion_score=2000, zone="bowl", bowl_motion_pixels=1785),
+        ]
+        before = classify_event(
+            [point(item.timestamp, item.x, item.y, motion_score=item.motion_score, zone=item.zone) for item in points],
+            feeding_window_active=True,
+            peak_motion_score=2228,
+        )
+        after = classify_event(points, feeding_window_active=True, peak_motion_score=2228)
+        self.assertLess(before.interest_score, 0.2)
+        self.assertEqual(after.summary, "Quick strike at the bowl")
+        self.assertGreaterEqual(after.interest_score, DEFAULT_KEEP_SCORE)
+
+    def test_bowl_mass_under_the_catch_floor_is_not_a_strike(self) -> None:
+        points = [
+            point(i * 0.1, 144, 140, motion_score=420, zone="rock_hide", bowl_motion_pixels=40)
+            for i in range(8)
+        ]
+        classification = classify_event(points, feeding_window_active=True, peak_motion_score=420)
+        self.assertLess(classification.interest_score, DEFAULT_KEEP_SCORE)
+        self.assertNotEqual(classification.event_type, "feeding_likely")
+        self.assertLess(40, SUBSTANTIAL_BOWL_PIXELS)
+
+    def test_two_second_bowl_mass_is_still_a_brief_visit(self) -> None:
+        points = [
+            point(i * 0.1, 110 + i, 180, motion_score=1600, zone="bowl", bowl_motion_pixels=400)
+            for i in range(21)
+        ]
+        classification = classify_event(points, feeding_window_active=True, peak_motion_score=1600)
+        self.assertNotEqual(classification.summary, "Quick strike at the bowl")
+        self.assertNotEqual(classification.summary, "Likely feeding at bowl")
+        self.assertLess(classification.interest_score, DEFAULT_KEEP_SCORE)
+
+    def test_sustained_bowl_mass_at_the_hide_mouth_is_a_feeding_session(self) -> None:
+        # She can eat with her head in the bowl while the largest contour,
+        # the body, stays at the moist-hide mouth for several seconds.
+        bare = [point(i * 0.25, 144, 140, motion_score=800, zone="rock_hide") for i in range(16)]
+        fed = [
+            point(i * 0.25, 144, 140, motion_score=800, zone="rock_hide", bowl_motion_pixels=400)
+            for i in range(16)
+        ]
+        before = classify_event(bare, feeding_window_active=True, peak_motion_score=800)
+        after = classify_event(fed, feeding_window_active=True, peak_motion_score=800)
+        self.assertNotEqual(before.event_type, "feeding_likely")
+        self.assertLess(before.interest_score, DEFAULT_KEEP_SCORE)
+        self.assertEqual(after.summary, "Likely feeding at bowl")
+        self.assertGreaterEqual(after.interest_score, DEFAULT_KEEP_SCORE)
+        self.assertEqual(after.retention_category, KEEP_VIDEO)
+
+    def test_bowl_session_is_not_diluted_by_the_approach_crawl(self) -> None:
+        crawl = [point(i * 0.15, 30 + i * 2, 40, motion_score=900, zone="open") for i in range(30)]
+        bowl = [point(10 + i * 0.2, 110, 180, motion_score=900, zone="bowl") for i in range(16)]
+        before_shape = classify_event(crawl, feeding_window_active=True, peak_motion_score=900)
+        classification = classify_event(crawl + bowl, feeding_window_active=True, peak_motion_score=900)
+        self.assertLess(before_shape.interest_score, DEFAULT_KEEP_SCORE)
+        self.assertEqual(classification.summary, "Likely feeding at bowl")
+        self.assertGreaterEqual(classification.interest_score, DEFAULT_KEEP_SCORE)
+        self.assertEqual(classification.retention_category, KEEP_VIDEO)
+
+    def test_preroll_crawl_does_not_erase_a_later_hide_mouth_strike(self) -> None:
+        crawl = [point(i * 0.5, 220, 80, motion_score=3000, zone="open") for i in range(8)]
+        strike = [
+            point(86.25, 148, 132, motion_score=528, zone="rock_hide"),
+            point(90.88, 144, 139, motion_score=1408, zone="rock_hide"),
+            point(91.00, 142, 143, motion_score=912, zone="rock_hide"),
+            point(91.12, 145, 140, motion_score=832, zone="rock_hide"),
+            point(91.25, 145, 147, motion_score=528, zone="rock_hide"),
+            point(91.88, 145, 156, motion_score=208, zone="bowl"),
+            point(100.0, 145, 170, motion_score=176, zone="bowl"),
+        ]
+        alone = classify_event(strike, feeding_window_active=True, peak_motion_score=1408)
+        with_crawl = classify_event(crawl + strike, feeding_window_active=True, peak_motion_score=3000)
+        self.assertEqual(alone.summary, "Quick strike at the bowl")
+        self.assertEqual(with_crawl.summary, "Quick strike at the bowl")
+        self.assertGreaterEqual(with_crawl.interest_score, DEFAULT_KEEP_SCORE)
+
+    def test_two_hide_mouth_strikes_in_one_clip_are_kept(self) -> None:
+        strike = [
+            point(90.88, 144, 139, motion_score=1408, zone="rock_hide"),
+            point(91.00, 142, 143, motion_score=912, zone="rock_hide"),
+            point(91.12, 145, 140, motion_score=832, zone="rock_hide"),
+            point(91.25, 145, 147, motion_score=528, zone="rock_hide"),
+            point(91.88, 145, 156, motion_score=208, zone="bowl"),
+        ]
+        later = [
+            point(item.timestamp + 10, item.x, item.y, motion_score=item.motion_score, zone=item.zone)
+            for item in strike
+        ]
+        classification = classify_event(strike + later, feeding_window_active=True, peak_motion_score=1408)
+        self.assertEqual(classification.summary, "Quick strike at the bowl")
+        self.assertGreaterEqual(classification.interest_score, DEFAULT_KEEP_SCORE)
+
+    def test_logged_trigger_mass_changes_the_keep_decision(self) -> None:
+        # Nov 29 21:22, bowl=1280, was "Crawling around enclosure" at 0.22
+        # because the centroid moved and the burst was shorter than the
+        # old 4-point strike rule.
+        before = classify_event(
+            [
+                point(0.0, 120, 190, motion_score=1504, zone="bowl"),
+                point(0.1, 150, 170, motion_score=1400, zone="bowl"),
+                point(0.2, 190, 150, motion_score=1200, zone="open"),
+            ],
+            feeding_window_active=True,
+            peak_motion_score=1504,
+        )
+        after = score_logged_capture(trigger_bowl_pixels=1280, motion_score=1504)
+        missed = score_logged_capture(trigger_bowl_pixels=195, motion_score=1494)
+        self.assertEqual(before.summary, "Crawling around enclosure")
+        self.assertGreater(before.interest_score, 0.20)
+        self.assertLess(before.interest_score, 0.26)
+        self.assertGreaterEqual(after.interest_score, DEFAULT_KEEP_SCORE)
+        self.assertEqual(after.retention_category, KEEP_VIDEO)
+        self.assertLess(missed.interest_score, DEFAULT_KEEP_SCORE)
 
 
 if __name__ == "__main__":

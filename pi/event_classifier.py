@@ -14,6 +14,9 @@ class MotionTracePoint:
     motion_score: float
     coverage_fraction: float
     zone: str
+    # Foreground pixels inside the bowl rect on this frame, in 320x240 units.
+    # The centroid can sit on the body at the hide while the head is in the bowl.
+    bowl_motion_pixels: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -68,8 +71,18 @@ MIN_POINT_MOTION = 80
 TELEPORT_PX = 90
 FEEDING_MIN_DWELL_SECONDS = 3.0
 FEEDING_MIN_POINTS = 12
-FEEDING_MIN_FRACTION = 0.50
 EXCEPTIONAL_MIN_NET_PX = 200
+# Gecko-sized bowl mass, in the Pi's 320x240 foreground pixels.
+# On 16 Nov 2026 the bug-catch lunge changed 81–155 pixels in the bowl on a
+# 160x120 frame (about 320–620px at 320x240) while the centroid stayed at the
+# moist-hide mouth. The next journal counts below that, 195 and 192, were a
+# hide entry and a long crawl. Flicker triggers are 4–30px and never qualify.
+SUBSTANTIAL_BOWL_PIXELS = 250
+BURST_MAX_SPAN_SECONDS = 0.8
+BURST_MAX_GAP_SECONDS = 0.4
+# Two samples is the feeding-window global trigger. Two centroid hits with no
+# bowl mass are still not a catch; the mass threshold is what changed.
+BURST_MIN_SAMPLES = 2
 
 
 def zone_for_point(x: float, y: float) -> str:
@@ -107,11 +120,44 @@ def classify_event(
     peak_motion_score: float,
     keep_score: float | None = None,
     summary_score: float | None = None,
+    bowl_samples: list[tuple[float, float]] | None = None,
 ) -> EventClassification:
+    """Score a finished clip.
+
+    ``bowl_samples`` is ``(timestamp, bowl_foreground_pixels)`` for every
+    analyzed frame, including frames that never became a centroid point.
+    The live recorder measures that mass to decide when to start a clip, and
+    the score uses the same series. Passing None derives it from each point's
+    ``bowl_motion_pixels``.
+    """
     keep = keep_score_threshold() if keep_score is None else keep_score
     summary = summary_score_threshold() if summary_score is None else summary_score
     if summary > keep:
         summary = keep
+
+    samples = list(bowl_samples) if bowl_samples is not None else _samples_from_points(points)
+    start_hide = _start_hide(points) if points else None
+    # Bowl mass is decided before the lighting shortcut. A head in the bowl
+    # can be a small, fragmented contour, and those points fail the
+    # motion-score floor that the lighting check treats as "no animal".
+    bowl_hit = _classify_bowl_mass(
+        samples,
+        feeding_window_active=feeding_window_active,
+        peak=peak_motion_score,
+        start_hide=start_hide,
+    )
+    if bowl_hit is not None:
+        event_type, bowl_summary, score, source_zone = bowl_hit
+        return _result(
+            event_type=event_type,
+            summary=bowl_summary,
+            source_zone=source_zone,
+            target_zone="bowl",
+            score=score,
+            wants_video=True,
+            keep_score=keep,
+            summary_score=summary,
+        )
 
     if not points:
         return _result(
@@ -169,8 +215,9 @@ def classify_event(
 
     # A bug catch is a short, gecko-sized burst at the bowl. It does not last
     # long enough to be a feeding session, and the net movement can be tiny
-    # because she strikes and stays. Bowl-pixel flicker never reaches this:
-    # those frames are smaller than a trace point.
+    # because she strikes and stays. Earlier crawling in the pre-roll does
+    # not cancel it. Bowl-pixel flicker stays under SUBSTANTIAL_BOWL_PIXELS
+    # and never qualifies.
     if _is_bowl_strike(tracked) or _is_hide_mouth_strike(tracked):
         return _result(
             event_type="feeding_likely",
@@ -283,7 +330,9 @@ def trace_from_gray_frames(
             previous = frame
             continue
 
+        bowl_left, bowl_top, bowl_right, bowl_bottom = ZONE_RECTS["bowl"]
         count = 0
+        bowl_count = 0
         sum_x = 0.0
         sum_y = 0.0
         for y in range(0, height, step):
@@ -294,6 +343,11 @@ def trace_from_gray_frames(
                 count += 1
                 sum_x += x
                 sum_y += y
+                if (
+                    bowl_left * width <= x <= bowl_right * width
+                    and bowl_top * height <= y <= bowl_bottom * height
+                ):
+                    bowl_count += 1
 
         previous = frame
         if count == 0:
@@ -301,8 +355,9 @@ def trace_from_gray_frames(
 
         coverage = (count * sample_area) / (width * height)
         motion_score = count * score_scale
+        bowl_pixels = bowl_count * score_scale
         peak = max(peak, motion_score)
-        if motion_score < MIN_POINT_MOTION:
+        if motion_score < MIN_POINT_MOTION and bowl_pixels < SUBSTANTIAL_BOWL_PIXELS:
             continue
 
         centroid_x = (sum_x / count) * scale_x
@@ -315,6 +370,7 @@ def trace_from_gray_frames(
                 motion_score=motion_score,
                 coverage_fraction=coverage,
                 zone=zone_for_point(centroid_x, centroid_y),
+                bowl_motion_pixels=bowl_pixels,
             )
         )
 
@@ -397,33 +453,184 @@ def _feeding_score(
     feeding_window_active: bool,
     start_hide: str | None,
 ) -> float | None:
-    bowl_points = int(features["bowl_points"])
-    bowl_dwell = float(features["bowl_dwell"])
-    count = int(features["count"])
-    if count <= 0 or bowl_points < FEEDING_MIN_POINTS:
-        return None
-    if bowl_dwell < FEEDING_MIN_DWELL_SECONDS:
-        return None
-    if bowl_points / count < FEEDING_MIN_FRACTION:
-        return None
+    # Score each stay at the bowl on its own. A crawl in the 60s pre-roll
+    # used to drop the bowl fraction of the whole clip under 0.50, so a real
+    # 3s session was labeled as ordinary crawling and capped at 0.26.
+    best: float | None = None
+    for episode in _point_runs([point for point in points if point.zone == "bowl"], 1.5):
+        if len(episode) < FEEDING_MIN_POINTS:
+            continue
+        dwell = _dwell_seconds(episode, "bowl")
+        if dwell < FEEDING_MIN_DWELL_SECONDS:
+            continue
+        coverages = [point.coverage_fraction for point in episode]
+        if coverages and float(median(coverages)) > 0.055:
+            continue
+        score = _session_score(
+            dwell,
+            feeding_window_active=feeding_window_active,
+            peak=float(features["peak"]),
+            start_hide=start_hide,
+        )
+        best = score if best is None else max(best, score)
+    return best
 
-    bowl_coverages = [point.coverage_fraction for point in points if point.zone == "bowl"]
-    if bowl_coverages and float(median(bowl_coverages)) > 0.055:
-        return None
 
+def _session_score(
+    dwell: float,
+    *,
+    feeding_window_active: bool,
+    peak: float,
+    start_hide: str | None,
+) -> float:
     # A 3s bowl session during the feeding window clears the default keep
-    # score. A longer stay, a trip out of a hide, or a strong peak adds to it.
-    # Anything shorter never reaches this function.
-    score = 0.66 + min(0.18, max(0.0, bowl_dwell - FEEDING_MIN_DWELL_SECONDS) / 12)
-    if bowl_points / count >= 0.70:
-        score += 0.04
+    # score. The episode is entirely at the bowl, which is the old +0.04
+    # for a stay that was at least 70% bowl. Anything shorter never reaches
+    # this function.
+    score = 0.66 + min(0.18, max(0.0, dwell - FEEDING_MIN_DWELL_SECONDS) / 12)
+    score += 0.04
     if feeding_window_active:
         score += 0.08
-    if float(features["peak"]) >= 2500:
+    if peak >= 2500:
         score += 0.04
     if start_hide is not None:
         score += 0.04
     return min(score, 1.0)
+
+
+def _samples_from_points(points: list[MotionTracePoint]) -> list[tuple[float, float]]:
+    return [
+        (point.timestamp, point.bowl_motion_pixels)
+        for point in points
+        if point.bowl_motion_pixels > 0 and point.coverage_fraction <= MAX_USEFUL_COVERAGE
+    ]
+
+
+def _classify_bowl_mass(
+    samples: list[tuple[float, float]],
+    *,
+    feeding_window_active: bool,
+    peak: float,
+    start_hide: str | None,
+) -> tuple[str, str, float, str | None] | None:
+    """Classify gecko-sized bowl mass that the centroid never entered.
+
+    Returns event type, summary, score, and source zone.
+    """
+    high = sorted(stamp for stamp, pixels in samples if pixels >= SUBSTANTIAL_BOWL_PIXELS)
+    if len(high) < BURST_MIN_SAMPLES:
+        return None
+
+    for run in _time_runs(high, 1.5):
+        if len(run) < FEEDING_MIN_POINTS:
+            continue
+        dwell = _timestamp_dwell(run, 1.5)
+        if dwell < FEEDING_MIN_DWELL_SECONDS:
+            continue
+        return (
+            "feeding_likely",
+            "Likely feeding at bowl",
+            _session_score(
+                dwell,
+                feeding_window_active=feeding_window_active,
+                peak=peak,
+                start_hide=start_hide,
+            ),
+            start_hide,
+        )
+
+    for run in _time_runs(high, BURST_MAX_GAP_SECONDS):
+        if len(run) < BURST_MIN_SAMPLES:
+            continue
+        if run[-1] - run[0] <= BURST_MAX_SPAN_SECONDS + 1e-6:
+            return (
+                "feeding_likely",
+                "Quick strike at the bowl",
+                0.82,
+                start_hide or "rock_hide",
+            )
+    return None
+
+
+def score_logged_capture(
+    *,
+    trigger_bowl_pixels: float,
+    motion_score: float,
+    feeding_window_active: bool = True,
+) -> EventClassification:
+    """Replay one discarded capture from the Pi journal.
+
+    The clip file is gone. The journal stored the bowl pixel count on the
+    trigger frame and nothing about the frames around it. That frame is the
+    one that completed a multi-frame trigger (three frames for bowl
+    activity, two for global motion), so a count at or above
+    SUBSTANTIAL_BOWL_PIXELS is rebuilt as three samples at that mass. Two
+    samples would also clear the burst rule; one would not. The centroid is
+    left at the moist hide, which is the shape that used to score as a
+    twitch. A smaller count is the flicker and ordinary crawling the
+    centroid scorer already discarded.
+    """
+    if trigger_bowl_pixels < SUBSTANTIAL_BOWL_PIXELS:
+        return classify_event(
+            [],
+            feeding_window_active=feeding_window_active,
+            peak_motion_score=motion_score,
+        )
+
+    samples = [(index * 0.1, float(trigger_bowl_pixels)) for index in range(3)]
+    points = [
+        MotionTracePoint(
+            timestamp=index * 0.1,
+            x=144,
+            y=140,
+            motion_score=float(motion_score),
+            coverage_fraction=0.02,
+            zone="rock_hide",
+            bowl_motion_pixels=float(trigger_bowl_pixels),
+        )
+        for index in range(3)
+    ]
+    return classify_event(
+        points,
+        feeding_window_active=feeding_window_active,
+        peak_motion_score=float(motion_score),
+        bowl_samples=samples,
+    )
+
+
+def _time_runs(stamps: list[float], max_gap: float) -> list[list[float]]:
+    if not stamps:
+        return []
+    ordered = sorted(stamps)
+    runs = [[ordered[0]]]
+    for stamp in ordered[1:]:
+        if stamp - runs[-1][-1] <= max_gap:
+            runs[-1].append(stamp)
+        else:
+            runs.append([stamp])
+    return runs
+
+
+def _point_runs(points: list[MotionTracePoint], max_gap: float) -> list[list[MotionTracePoint]]:
+    ordered = sorted(points, key=lambda point: point.timestamp)
+    if not ordered:
+        return []
+    runs = [[ordered[0]]]
+    for point in ordered[1:]:
+        if point.timestamp - runs[-1][-1].timestamp <= max_gap:
+            runs[-1].append(point)
+        else:
+            runs.append([point])
+    return runs
+
+
+def _timestamp_dwell(stamps: list[float], max_gap: float) -> float:
+    total = 0.0
+    for previous, stamp in zip(stamps, stamps[1:]):
+        delta = stamp - previous
+        if 0 < delta <= max_gap:
+            total += delta
+    return total
 
 
 def _is_bowl_strike(points: list[MotionTracePoint]) -> bool:
@@ -440,19 +647,22 @@ def _is_bowl_strike(points: list[MotionTracePoint]) -> bool:
         for point in points
         if point.motion_score >= hot_floor and point.coverage_fraction <= 0.04
     ]
-    if len(hot) < 4:
-        return False
-
-    hot.sort(key=lambda point: point.timestamp)
-    if hot[-1].timestamp - hot[0].timestamp > 0.8:
-        return False
-
-    bowl_hits = sum(point.zone == "bowl" for point in hot)
-    if bowl_hits < 4 or bowl_hits / len(hot) < 0.75:
-        return False
-    if float(median(point.coverage_fraction for point in hot)) > 0.035:
-        return False
-    return True
+    # A second strike, or a strike after the approach crawl, used to be
+    # merged into one span and rejected because the whole clip was longer
+    # than 0.8s. Each isolated burst is judged on its own. A continuous
+    # visit longer than that is still not a strike.
+    for run in _point_runs(hot, 0.35):
+        if len(run) < 4:
+            continue
+        if run[-1].timestamp - run[0].timestamp > BURST_MAX_SPAN_SECONDS:
+            continue
+        bowl_hits = sum(point.zone == "bowl" for point in run)
+        if bowl_hits < 4 or bowl_hits / len(run) < 0.75:
+            continue
+        if float(median(point.coverage_fraction for point in run)) > 0.035:
+            continue
+        return True
+    return False
 
 
 def _is_hide_mouth_strike(points: list[MotionTracePoint]) -> bool:
@@ -461,15 +671,30 @@ def _is_hide_mouth_strike(points: list[MotionTracePoint]) -> bool:
     On 16 Nov 2026 the bug catch was a half-second burst at the rock-hide
     entrance (the body), then the head touched the bowl. The centroid never
     sat inside the bowl rect, and the scores were far below a floor crawl.
+    The burst does not have to be the loudest motion in the clip. Approach
+    crawling in the pre-roll is a different episode.
     """
     if len(points) < 4:
         return False
 
-    peak_point = max(points, key=lambda point: point.motion_score)
-    peak = peak_point.motion_score
-    if peak < 800 or peak_point.coverage_fraction > 0.03 or peak_point.zone != "rock_hide":
-        return False
+    candidates = [
+        point
+        for point in points
+        if point.motion_score >= 800 and point.coverage_fraction <= 0.03 and point.zone == "rock_hide"
+    ]
+    candidates.sort(key=lambda point: point.motion_score, reverse=True)
+    tried: list[float] = []
+    for peak_point in candidates:
+        if any(abs(peak_point.timestamp - seen) <= 0.6 for seen in tried):
+            continue
+        tried.append(peak_point.timestamp)
+        if _hide_mouth_cluster(points, peak_point):
+            return True
+    return False
 
+
+def _hide_mouth_cluster(points: list[MotionTracePoint], peak_point: MotionTracePoint) -> bool:
+    peak = peak_point.motion_score
     cluster = [
         point
         for point in points
@@ -489,16 +714,27 @@ def _is_hide_mouth_strike(points: list[MotionTracePoint]) -> bool:
     reached_bowl = any(
         point.zone == "bowl" and 0 <= point.timestamp - cluster[-1].timestamp <= 1.5
         for point in points
-    )
+    ) or any(point.bowl_motion_pixels >= SUBSTANTIAL_BOWL_PIXELS for point in cluster)
     if not reached_bowl:
         return False
 
-    outside = [
+    # Motion beside the lunge means she was already crawling through the
+    # mouth. Motion a minute earlier, in the pre-roll, does not.
+    burst_start = cluster[0].timestamp
+    burst_end = cluster[-1].timestamp
+    near = [
         point.motion_score
         for point in points
-        if point.timestamp < cluster[0].timestamp - 4 or point.timestamp > cluster[-1].timestamp + 4
+        if burst_start - 4 <= point.timestamp <= burst_end + 4
+        and not (
+            burst_start <= point.timestamp <= burst_end + 1.5
+            and (
+                point.zone in {"rock_hide", "bowl"}
+                or point.bowl_motion_pixels >= SUBSTANTIAL_BOWL_PIXELS
+            )
+        )
     ]
-    if outside and max(outside) >= peak * 0.7:
+    if near and max(near) >= peak * 0.7:
         return False
     return True
 
