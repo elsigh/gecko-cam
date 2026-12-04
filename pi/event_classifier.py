@@ -142,6 +142,7 @@ def classify_event(
     # motion-score floor that the lighting check treats as "no animal".
     bowl_hit = _classify_bowl_mass(
         samples,
+        points,
         feeding_window_active=feeding_window_active,
         peak=peak_motion_score,
         start_hide=start_hide,
@@ -506,8 +507,15 @@ def _samples_from_points(points: list[MotionTracePoint]) -> list[tuple[float, fl
     ]
 
 
+# Bowl pixels count only when the animal is at the bowl or the moist-hide
+# mouth. A floor crawl's centroid stays in the open while part of the body
+# overlaps the bowl rect; that spill is not a feeding session.
+_BOWL_MASS_ZONES = frozenset({"bowl", "rock_hide"})
+
+
 def _classify_bowl_mass(
     samples: list[tuple[float, float]],
+    points: list[MotionTracePoint],
     *,
     feeding_window_active: bool,
     peak: float,
@@ -517,7 +525,7 @@ def _classify_bowl_mass(
 
     Returns event type, summary, score, and source zone.
     """
-    high = sorted(stamp for stamp, pixels in samples if pixels >= SUBSTANTIAL_BOWL_PIXELS)
+    high = _bowl_mass_times(points, samples)
     if len(high) < BURST_MIN_SAMPLES:
         return None
 
@@ -542,14 +550,69 @@ def _classify_bowl_mass(
     for run in _time_runs(high, BURST_MAX_GAP_SECONDS):
         if len(run) < BURST_MIN_SAMPLES:
             continue
-        if run[-1] - run[0] <= BURST_MAX_SPAN_SECONDS + 1e-6:
-            return (
-                "feeding_likely",
-                "Quick strike at the bowl",
-                0.82,
-                start_hide or "rock_hide",
-            )
+        if run[-1] - run[0] > BURST_MAX_SPAN_SECONDS + 1e-6:
+            continue
+        # A half-second dip into the bowl in the middle of a floor crawl
+        # is the same animal still crawling. The 16 Nov catch has no
+        # open-floor motion beside it.
+        if _open_crawl_beside(points, run[0], run[-1]):
+            continue
+        return (
+            "feeding_likely",
+            "Quick strike at the bowl",
+            0.82,
+            start_hide or "rock_hide",
+        )
     return None
+
+
+def _bowl_mass_times(
+    points: list[MotionTracePoint],
+    samples: list[tuple[float, float]],
+) -> list[float]:
+    times = []
+    for stamp, pixels in samples:
+        if pixels < SUBSTANTIAL_BOWL_PIXELS:
+            continue
+        zone = _centroid_zone_near(points, stamp)
+        # No centroid at all: a fragmented head in the bowl, with no body
+        # blob to steal the zone. An open-floor centroid means the pixels
+        # are spill from a crawl.
+        if zone is None or zone in _BOWL_MASS_ZONES:
+            times.append(stamp)
+    return sorted(times)
+
+
+def _centroid_zone_near(points: list[MotionTracePoint], stamp: float) -> str | None:
+    if not points:
+        return None
+    best_delta = min(abs(point.timestamp - stamp) for point in points)
+    if best_delta > 0.15:
+        return None
+    nearest = [
+        point
+        for point in points
+        if abs(abs(point.timestamp - stamp) - best_delta) < 1e-6
+    ]
+    for zone in ("bowl", "rock_hide"):
+        if any(point.zone == zone for point in nearest):
+            return zone
+    return nearest[0].zone
+
+
+def _open_crawl_beside(
+    points: list[MotionTracePoint],
+    burst_start: float,
+    burst_end: float,
+) -> bool:
+    for point in points:
+        if point.zone != "open" or point.motion_score < 500:
+            continue
+        if point.coverage_fraction > MAX_USEFUL_COVERAGE:
+            continue
+        if burst_start - 4 <= point.timestamp <= burst_end + 4:
+            return True
+    return False
 
 
 def score_logged_capture(

@@ -433,6 +433,35 @@ class EventClassifierTests(unittest.TestCase):
         self.assertGreaterEqual(after.interest_score, DEFAULT_KEEP_SCORE)
         self.assertEqual(after.retention_category, KEEP_VIDEO)
 
+    def test_floor_crawl_bowl_spill_is_not_feeding(self) -> None:
+        # 16 Nov 21:00-21:02. Her centroid stays on the open floor while part
+        # of the body overlaps the bowl rect, and she dips into the bowl for
+        # a fraction of a second. That is the crawl, not a feeding session.
+        crawl = [
+            point(
+                i * 0.125,
+                220,
+                180,
+                motion_score=3000,
+                zone="open",
+                bowl_motion_pixels=800,
+            )
+            for i in range(40)
+        ]
+        dip = [
+            point(2.0, 140, 180, motion_score=600, zone="bowl", bowl_motion_pixels=500),
+            point(2.4, 142, 182, motion_score=700, zone="bowl", bowl_motion_pixels=520),
+        ]
+        classification = classify_event(
+            crawl + dip,
+            feeding_window_active=True,
+            peak_motion_score=3000,
+        )
+        self.assertNotEqual(classification.summary, "Likely feeding at bowl")
+        self.assertNotEqual(classification.summary, "Quick strike at the bowl")
+        self.assertLess(classification.interest_score, DEFAULT_KEEP_SCORE)
+        self.assertEqual(classification.retention_category, DISCARD)
+
     def test_bowl_session_is_not_diluted_by_the_approach_crawl(self) -> None:
         crawl = [point(i * 0.15, 30 + i * 2, 40, motion_score=900, zone="open") for i in range(30)]
         bowl = [point(10 + i * 0.2, 110, 180, motion_score=900, zone="bowl") for i in range(16)]
