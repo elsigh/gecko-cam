@@ -1,7 +1,10 @@
-"""Which discarded clips from 17 Nov–4 Dec 2026 the fixed scorer would keep.
+"""What-if replay of the 17 Nov–4 Dec 2026 discards.
 
-The mp4s were deleted from /tmp. The journal still has the trigger frame's
-bowl pixel count, and that is the only bowl measurement we can replay.
+The mp4s were deleted. The journal stored the bowl pixel count on the
+trigger frame only. ``score_logged_capture`` keeps a clip when that count
+is gecko-sized AND we assume the rest of the trigger burst matched it.
+A real rising edge (5px, 5px, then the logged count) does not. This test
+is that assumption, not a count of clips the journal proves would be kept.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ KEPT_IDS = {
 
 
 class DiscardedJournalTests(unittest.TestCase):
-    def test_five_of_the_216_discards_would_be_kept(self) -> None:
+    def test_five_clips_clear_only_if_the_logged_mass_lasted_the_burst(self) -> None:
         clips = json.loads(JOURNAL_PATH.read_text())["clips"]
         self.assertEqual(len(clips), 216)
 

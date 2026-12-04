@@ -505,6 +505,75 @@ class EventClassifierTests(unittest.TestCase):
         self.assertEqual(classification.summary, "Quick strike at the bowl")
         self.assertGreaterEqual(classification.interest_score, DEFAULT_KEEP_SCORE)
 
+    def test_a_later_stay_is_not_hidden_by_a_shorter_one(self) -> None:
+        early = [
+            point(i * 0.25, 144, 140, motion_score=800, zone="rock_hide", bowl_motion_pixels=400)
+            for i in range(13)
+        ]
+        later = [
+            point(20 + i * 0.25, 144, 140, motion_score=800, zone="rock_hide", bowl_motion_pixels=400)
+            for i in range(25)
+        ]
+        early_only = classify_event(early, feeding_window_active=True, peak_motion_score=800)
+        both = classify_event(early + later, feeding_window_active=True, peak_motion_score=800)
+        self.assertGreater(both.interest_score, early_only.interest_score)
+        self.assertEqual(both.summary, "Likely feeding at bowl")
+        with env(GECKO_KEEP_SCORE="0.90"):
+            dropped = classify_event(early, feeding_window_active=True, peak_motion_score=800)
+            kept = classify_event(early + later, feeding_window_active=True, peak_motion_score=800)
+        self.assertNotEqual(dropped.retention_category, KEEP_VIDEO)
+        self.assertEqual(kept.retention_category, KEEP_VIDEO)
+
+    def test_empty_frames_between_bowl_hits_are_not_a_stay(self) -> None:
+        samples: list[tuple[float, float]] = []
+        points = []
+        for index in range(12):
+            stamp = index * 0.3
+            samples.append((stamp, 400.0))
+            samples.append((stamp + 0.1, 0.0))
+            samples.append((stamp + 0.2, 0.0))
+            points.append(
+                point(stamp, 144, 140, motion_score=800, zone="rock_hide", bowl_motion_pixels=400)
+            )
+        classification = classify_event(
+            points,
+            feeding_window_active=True,
+            peak_motion_score=800,
+            bowl_samples=samples,
+        )
+        self.assertNotEqual(classification.summary, "Likely feeding at bowl")
+        self.assertNotEqual(classification.summary, "Quick strike at the bowl")
+        self.assertLess(classification.interest_score, DEFAULT_KEEP_SCORE)
+
+    def test_broad_coverage_bowl_samples_are_not_a_strike(self) -> None:
+        samples = [(0.0, 400.0, 0.10), (0.1, 400.0, 0.09)]
+        classification = classify_event(
+            [],
+            feeding_window_active=True,
+            peak_motion_score=8000,
+            bowl_samples=samples,
+        )
+        self.assertNotEqual(classification.summary, "Quick strike at the bowl")
+        self.assertLess(classification.interest_score, DEFAULT_KEEP_SCORE)
+
+    def test_a_rising_bowl_edge_is_not_a_catch(self) -> None:
+        # The logged frame can be the third of 5px, 5px, 310px. Only 310
+        # was measured. That one frame is not a burst.
+        samples = [(0.0, 5.0), (0.1, 5.0), (0.2, 310.0)]
+        points = [
+            point(0.0, 144, 140, motion_score=200, zone="rock_hide", bowl_motion_pixels=5),
+            point(0.1, 144, 140, motion_score=200, zone="rock_hide", bowl_motion_pixels=5),
+            point(0.2, 144, 140, motion_score=200, zone="rock_hide", bowl_motion_pixels=310),
+        ]
+        classification = classify_event(
+            points,
+            feeding_window_active=True,
+            peak_motion_score=200,
+            bowl_samples=samples,
+        )
+        self.assertLess(classification.interest_score, DEFAULT_KEEP_SCORE)
+        self.assertNotEqual(classification.retention_category, KEEP_VIDEO)
+
     def test_logged_trigger_mass_changes_the_keep_decision(self) -> None:
         # Nov 29 21:22, bowl=1280, was "Crawling around enclosure" at 0.22
         # because the centroid moved and the burst was shorter than the

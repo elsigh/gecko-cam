@@ -120,15 +120,15 @@ def classify_event(
     peak_motion_score: float,
     keep_score: float | None = None,
     summary_score: float | None = None,
-    bowl_samples: list[tuple[float, float]] | None = None,
+    bowl_samples: list[tuple[float, ...]] | None = None,
 ) -> EventClassification:
     """Score a finished clip.
 
-    ``bowl_samples`` is ``(timestamp, bowl_foreground_pixels)`` for every
-    analyzed frame, including frames that never became a centroid point.
-    The live recorder measures that mass to decide when to start a clip, and
-    the score uses the same series. Passing None derives it from each point's
-    ``bowl_motion_pixels``.
+    ``bowl_samples`` is one entry per analyzed frame, including frames that
+    never became a centroid point: ``(timestamp, bowl_foreground_pixels)``
+    or ``(timestamp, bowl_foreground_pixels, coverage_fraction)``. Coverage
+    above the lighting cutoff is ignored. Passing None derives samples from
+    each point's ``bowl_motion_pixels``.
     """
     keep = keep_score_threshold() if keep_score is None else keep_score
     summary = summary_score_threshold() if summary_score is None else summary_score
@@ -499,12 +499,30 @@ def _session_score(
     return min(score, 1.0)
 
 
-def _samples_from_points(points: list[MotionTracePoint]) -> list[tuple[float, float]]:
+def _samples_from_points(points: list[MotionTracePoint]) -> list[tuple[float, float, float]]:
     return [
-        (point.timestamp, point.bowl_motion_pixels)
+        (point.timestamp, point.bowl_motion_pixels, point.coverage_fraction)
         for point in points
         if point.bowl_motion_pixels > 0 and point.coverage_fraction <= MAX_USEFUL_COVERAGE
     ]
+
+
+def _iter_samples(
+    samples: list[tuple[float, ...]],
+) -> list[tuple[float, float, float | None]]:
+    parsed: list[tuple[float, float, float | None]] = []
+    for sample in samples:
+        coverage = float(sample[2]) if len(sample) > 2 else None
+        parsed.append((float(sample[0]), float(sample[1]), coverage))
+    return parsed
+
+
+def _sample_is_substantial(pixels: float, coverage: float | None) -> bool:
+    if pixels < SUBSTANTIAL_BOWL_PIXELS:
+        return False
+    # Unknown coverage is a centroid point that was already filtered.
+    # A carried coverage above the lighting cutoff is a broad change.
+    return coverage is None or coverage <= MAX_USEFUL_COVERAGE
 
 
 # Bowl pixels count only when the animal is at the bowl or the moist-hide
@@ -514,7 +532,7 @@ _BOWL_MASS_ZONES = frozenset({"bowl", "rock_hide"})
 
 
 def _classify_bowl_mass(
-    samples: list[tuple[float, float]],
+    samples: list[tuple[float, ...]],
     points: list[MotionTracePoint],
     *,
     feeding_window_active: bool,
@@ -523,31 +541,34 @@ def _classify_bowl_mass(
 ) -> tuple[str, str, float, str | None] | None:
     """Classify gecko-sized bowl mass that the centroid never entered.
 
-    Returns event type, summary, score, and source zone.
+    Returns event type, summary, score, and source zone. When several
+    stays qualify, the highest score wins. An earlier 3s stay must not
+    hide a later longer one.
     """
-    high = _bowl_mass_times(points, samples)
+    parsed = _iter_samples(samples)
+    high = _bowl_mass_times(points, parsed)
     if len(high) < BURST_MIN_SAMPLES:
         return None
 
-    for run in _time_runs(high, 1.5):
+    best_feeding: tuple[str, str, float, str | None] | None = None
+    for run in _mass_runs(high, parsed, 1.5):
         if len(run) < FEEDING_MIN_POINTS:
             continue
         dwell = _timestamp_dwell(run, 1.5)
         if dwell < FEEDING_MIN_DWELL_SECONDS:
             continue
-        return (
-            "feeding_likely",
-            "Likely feeding at bowl",
-            _session_score(
-                dwell,
-                feeding_window_active=feeding_window_active,
-                peak=peak,
-                start_hide=start_hide,
-            ),
-            start_hide,
+        score = _session_score(
+            dwell,
+            feeding_window_active=feeding_window_active,
+            peak=peak,
+            start_hide=start_hide,
         )
+        if best_feeding is None or score > best_feeding[2]:
+            best_feeding = ("feeding_likely", "Likely feeding at bowl", score, start_hide)
+    if best_feeding is not None:
+        return best_feeding
 
-    for run in _time_runs(high, BURST_MAX_GAP_SECONDS):
+    for run in _mass_runs(high, parsed, BURST_MAX_GAP_SECONDS):
         if len(run) < BURST_MIN_SAMPLES:
             continue
         if run[-1] - run[0] > BURST_MAX_SPAN_SECONDS + 1e-6:
@@ -568,11 +589,11 @@ def _classify_bowl_mass(
 
 def _bowl_mass_times(
     points: list[MotionTracePoint],
-    samples: list[tuple[float, float]],
+    samples: list[tuple[float, float, float | None]],
 ) -> list[float]:
     times = []
-    for stamp, pixels in samples:
-        if pixels < SUBSTANTIAL_BOWL_PIXELS:
+    for stamp, pixels, coverage in samples:
+        if not _sample_is_substantial(pixels, coverage):
             continue
         zone = _centroid_zone_near(points, stamp)
         # No centroid at all: a fragmented head in the bowl, with no body
@@ -581,6 +602,40 @@ def _bowl_mass_times(
         if zone is None or zone in _BOWL_MASS_ZONES:
             times.append(stamp)
     return sorted(times)
+
+
+def _mass_runs(
+    high: list[float],
+    samples: list[tuple[float, float, float | None]],
+    max_gap: float,
+) -> list[list[float]]:
+    """Group high samples, but do not bridge a frame we know was empty.
+
+    Sparse traces have no sample between two hits, and a short gap there
+    can still be one stay. An explicit below-threshold sample between them
+    means the bowl was empty, so the hits are separate.
+    """
+    if not high:
+        return []
+    runs = [[high[0]]]
+    for stamp in high[1:]:
+        previous = runs[-1][-1]
+        if stamp - previous <= max_gap and not _empty_sample_between(samples, previous, stamp):
+            runs[-1].append(stamp)
+        else:
+            runs.append([stamp])
+    return runs
+
+
+def _empty_sample_between(
+    samples: list[tuple[float, float, float | None]],
+    start: float,
+    end: float,
+) -> bool:
+    return any(
+        start < stamp < end and not _sample_is_substantial(pixels, coverage)
+        for stamp, pixels, coverage in samples
+    )
 
 
 def _centroid_zone_near(points: list[MotionTracePoint], stamp: float) -> str | None:
@@ -621,17 +676,17 @@ def score_logged_capture(
     motion_score: float,
     feeding_window_active: bool = True,
 ) -> EventClassification:
-    """Replay one discarded capture from the Pi journal.
+    """What-if score for one discarded capture from the Pi journal.
 
     The clip file is gone. The journal stored the bowl pixel count on the
-    trigger frame and nothing about the frames around it. That frame is the
-    one that completed a multi-frame trigger (three frames for bowl
-    activity, two for global motion), so a count at or above
-    SUBSTANTIAL_BOWL_PIXELS is rebuilt as three samples at that mass. Two
-    samples would also clear the burst rule; one would not. The centroid is
-    left at the moist hide, which is the shape that used to score as a
-    twitch. A smaller count is the flicker and ordinary crawling the
-    centroid scorer already discarded.
+    trigger frame only. The bowl trigger completes when three frames are
+    above 4 pixels, and the global trigger does not require bowl mass at
+    all, so the earlier frames may have been flicker (5, 5, then 310).
+    This rebuilds three samples at the logged count. That is the burst
+    the clip would be if every frame had matched the logged one. It is
+    not a measurement of those frames. One high frame does not keep a clip.
+    The centroid is left at the moist hide. A smaller logged count is the
+    flicker and ordinary crawling the centroid scorer already discarded.
     """
     if trigger_bowl_pixels < SUBSTANTIAL_BOWL_PIXELS:
         return classify_event(
@@ -659,19 +714,6 @@ def score_logged_capture(
         peak_motion_score=float(motion_score),
         bowl_samples=samples,
     )
-
-
-def _time_runs(stamps: list[float], max_gap: float) -> list[list[float]]:
-    if not stamps:
-        return []
-    ordered = sorted(stamps)
-    runs = [[ordered[0]]]
-    for stamp in ordered[1:]:
-        if stamp - runs[-1][-1] <= max_gap:
-            runs[-1].append(stamp)
-        else:
-            runs.append([stamp])
-    return runs
 
 
 def _point_runs(points: list[MotionTracePoint], max_gap: float) -> list[list[MotionTracePoint]]:

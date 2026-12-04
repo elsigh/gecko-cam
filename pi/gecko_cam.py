@@ -358,12 +358,12 @@ def run() -> None:
     capture_motion_score = 0.0
     capture_peak_motion_score = 0.0
     capture_trace_points: list[MotionTracePoint] = []
-    capture_bowl_samples: list[tuple[float, float]] = []
+    capture_bowl_samples: list[tuple[float, float, float]] = []
     capture_trigger_reason = GLOBAL_MOTION_TRIGGER
     capture_trigger_bowl_motion_pixels = 0
     capture_triggered_at_ms = 0
     recent_trace_points: deque[MotionTracePoint] = deque()
-    recent_bowl_samples: deque[tuple[float, float]] = deque()
+    recent_bowl_samples: deque[tuple[float, float, float]] = deque()
     capture_started_in_feeding_window = False
     warmup_remaining = WARMUP_FRAMES
     consecutive_high_motion = 0
@@ -752,10 +752,10 @@ def run() -> None:
                 int(bowl_left * motion_frame_width):int(bowl_right * motion_frame_width),
             ]
             bowl_motion_pixels = cv2.countNonZero(bowl_mask)
-            recent_bowl_samples.append((now, float(bowl_motion_pixels)))
+            recent_bowl_samples.append((now, float(bowl_motion_pixels), float(coverage_fraction)))
             trim_recent_bowl_samples(now)
             if capturing:
-                capture_bowl_samples.append((now, float(bowl_motion_pixels)))
+                capture_bowl_samples.append((now, float(bowl_motion_pixels), float(coverage_fraction)))
             motion_summary["maxMotionScore"] = max(
                 float(motion_summary["maxMotionScore"]),
                 motion_score,
